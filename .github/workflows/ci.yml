@@ -8,29 +8,50 @@ on:
 
 jobs:
   build-and-test:
-    name: ${{ matrix.compiler }} ${{ matrix.sanitizer }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} ${{ matrix.compiler }} ${{ matrix.sanitizer }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - compiler: g++
+          - os: ubuntu-latest
+            compiler: g++
             sanitizer: none
             cmake_flags: ""
-          - compiler: clang++
+          - os: ubuntu-latest
+            compiler: clang++
             sanitizer: none
             cmake_flags: ""
-          - compiler: g++
+          - os: ubuntu-latest
+            compiler: g++
             sanitizer: asan+ubsan
             cmake_flags: "-DLSM_ASAN=ON"
-          - compiler: g++
+          - os: ubuntu-latest
+            compiler: g++
             sanitizer: tsan
             cmake_flags: "-DLSM_TSAN=ON"
+          # macos-latest runners are arm64 (Apple Silicon), which exercises two
+          # paths Linux never does: the F_FULLFSYNC branch in Sync(), and the
+          # portable slicing-by-8 CRC table, since there is no SSE4.2 there.
+          # Both were written blind until this job existed.
+          - os: macos-latest
+            compiler: clang++
+            sanitizer: none
+            cmake_flags: ""
+          - os: macos-latest
+            compiler: clang++
+            sanitizer: asan+ubsan
+            cmake_flags: "-DLSM_ASAN=ON"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ninja
+      - name: Install ninja (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Install ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja
 
       - name: Configure
         env:

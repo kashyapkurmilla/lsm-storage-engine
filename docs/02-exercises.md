@@ -20,6 +20,33 @@ Requires a C++20 compiler (GCC 11+ / Clang 14+), CMake 3.16+, Python 3, and a
 POSIX system. **Linux or macOS natively; on Windows use WSL2** — the file layer
 is POSIX (`unistd.h`, `fcntl`, `dirent`) and will not compile under MSVC.
 
+### macOS
+
+```sh
+xcode-select --install                 # Apple clang, if you have not already
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+brew install cmake ninja               # cmake is not preinstalled on macOS
+```
+
+Then `clang++ --version` should report Apple clang 14 or newer.
+
+On Apple Silicon the build selects the portable slicing-by-8 CRC table rather
+than the SSE4.2 instruction, and `Sync()` uses `F_FULLFSYNC` instead of
+`fdatasync`. Both are expected; `cmake` prints which CRC path it chose, and
+`test_crc32c` reports it again at run time. Note that `F_FULLFSYNC` is
+genuinely slower than Linux's `fdatasync` — often several milliseconds, since
+it is a full device cache flush — so expect the `kEveryBatch` row of
+`quick_bench` to look worse on a Mac than the numbers quoted in exercise 3.
+That is the real cost of the guarantee on that platform, not a regression.
+
+### Debian / Ubuntu
+
+```sh
+sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build python3
+```
+
+### Build
+
 ```sh
 git clone https://github.com/kashyapkurmilla/lsm-storage-engine
 cd lsm-storage-engine

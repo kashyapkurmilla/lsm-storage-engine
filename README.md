@@ -62,7 +62,9 @@ measures the difference.
 ## Build and run
 
 Requires a C++20 compiler (GCC 11+ / Clang 14+), CMake 3.16+, and POSIX. No
-third-party dependencies — not even a test framework.
+third-party dependencies — not even a test framework. Linux and macOS
+(including Apple Silicon) are both covered by CI; on Windows use WSL2. If
+`cmake` is missing, see [the setup section of the exercises](docs/02-exercises.md#setup).
 
 ```sh
 cmake -S . -B build -G Ninja        # or omit -G Ninja for make

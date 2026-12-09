@@ -73,13 +73,36 @@ target_link_libraries(lsm PUBLIC Threads::Threads)
 
 # crc32c.cpp dispatches on CPU features at run time, so the *file* is compiled
 # with SSE4.2 enabled while the rest of the library stays portable. Without
-# this, __builtin_ia32_crc32* is unavailable even behind a runtime check.
-include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag(-msse4.2 LSM_HAS_MSSE42)
-if(LSM_HAS_MSSE42)
+# that flag, _mm_crc32_u64 is unavailable even behind a runtime check.
+#
+# We compile-test the ACTUAL code we need rather than just probing whether the
+# compiler accepts -msse4.2. Clang on arm64 (Apple Silicon) accepts unknown
+# -m flags with only a warning, so a flag probe reports success and then
+# <nmmintrin.h> and __builtin_cpu_supports fail to compile -- a confusing
+# error on exactly the machines where SSE is irrelevant. Compiling the
+# intrinsic and the feature query together is the check that actually answers
+# the question "can this toolchain build the hardware path?"
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-msse4.2")
+check_cxx_source_compiles("
+  #include <nmmintrin.h>
+  #include <cstdint>
+  int main() {
+    if (!__builtin_cpu_supports(\"sse4.2\")) return 1;
+    uint64_t c = _mm_crc32_u64(0, 0);
+    return static_cast<int>(c);
+  }
+" LSM_HAVE_SSE42_INTRINSIC)
+unset(CMAKE_REQUIRED_FLAGS)
+
+if(LSM_HAVE_SSE42_INTRINSIC)
   set_source_files_properties(src/util/crc32c.cpp
     PROPERTIES COMPILE_OPTIONS "-msse4.2")
   target_compile_definitions(lsm PRIVATE LSM_HAVE_SSE42=1)
+  message(STATUS "crc32c: SSE4.2 hardware path available (runtime-dispatched)")
+else()
+  message(STATUS "crc32c: portable slicing-by-8 table path "
+                 "(no SSE4.2 on this target -- expected on arm64)")
 endif()
 
 # ---- Tests ----------------------------------------------------------------

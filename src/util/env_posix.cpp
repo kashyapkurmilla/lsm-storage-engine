@@ -136,11 +136,26 @@ Status WritableFile::Sync() {
   if (::fdatasync(fd_) != 0) {
     return PosixError("fdatasync " + filename_, errno);
   }
-#else
-  // macOS fsync does not actually flush the drive's own cache; F_FULLFSYNC
-  // does. Without it, a durability claim on a Mac is false.
-  if (::fcntl(fd_, F_FULLFSYNC) != 0) {
+#elif defined(F_FULLFSYNC)
+  // On macOS, fsync(2) flushes the page cache to the DEVICE but does not ask
+  // the device to flush its own volatile write cache. The man page says so
+  // outright. So a plain fsync on a Mac returns before the data is on stable
+  // media, and any durability claim built on it is false. F_FULLFSYNC is the
+  // barrier that actually waits for the drive.
+  //
+  // It costs considerably more than fsync -- often several milliseconds, since
+  // it is a full device cache flush rather than a queued write -- and that is
+  // the honest price of the guarantee, not a bug to optimise away.
+  if (::fcntl(fd_, F_FULLFSYNC) == -1) {
+    // Not every filesystem implements it (some network and virtual mounts
+    // return ENOTSUP or EINVAL). Fall back to fsync rather than failing the
+    // write, but note that on such a mount the strong guarantee does not hold.
     if (::fsync(fd_) != 0) return PosixError("fsync " + filename_, errno);
+  }
+#else
+  // Other POSIX systems: plain fsync is the strongest portable barrier.
+  if (::fsync(fd_) != 0) {
+    return PosixError("fsync " + filename_, errno);
   }
 #endif
   return Status::OK();
