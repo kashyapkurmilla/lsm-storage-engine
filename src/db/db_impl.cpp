@@ -172,9 +172,13 @@ Status DBImpl::Recover() {
     }
 
     last_sequence_ = max_seq;
+    // "entries" deliberately, not "keys": a tombstone occupies a memtable
+    // entry but is not a live key, so this number is legitimately higher than
+    // what an iterator will show you. Conflating the two is how you end up
+    // confused about where a deleted key went.
     std::fprintf(stderr,
-                 "[lsm] recovered %llu log records, %zu live keys, sequence %llu"
-                 "%s\n",
+                 "[lsm] recovered %llu log records -> %zu memtable entries "
+                 "(tombstones included), sequence %llu%s\n",
                  static_cast<unsigned long long>(records), mem_->NumEntries(),
                  static_cast<unsigned long long>(last_sequence_),
                  reporter.events() ? " (WITH CORRUPTION, see above)" : "");

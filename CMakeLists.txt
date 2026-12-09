@@ -109,7 +109,16 @@ if(LSM_BUILD_TOOLS)
   target_link_libraries(crash_verify PRIVATE lsm)
   target_include_directories(crash_verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
+  add_executable(lsm_scan tools/lsm_scan.cpp)
+  target_link_libraries(lsm_scan PRIVATE lsm)
+
   add_executable(quick_bench tools/quick_bench.cpp)
   target_link_libraries(quick_bench PRIVATE lsm)
   target_include_directories(quick_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+  # The worked example from docs/02-exercises.md. Uses ONLY the public
+  # headers in include/ -- no src/ include path -- which is the proof that
+  # the public API is self-contained.
+  add_executable(demo examples/demo.cpp)
+  target_link_libraries(demo PRIVATE lsm)
 endif()

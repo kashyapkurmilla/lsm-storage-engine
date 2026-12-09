@@ -71,6 +71,10 @@ ninja -C build
 ctest --test-dir build --output-on-failure    # unit tests
 tools/crash_test.py --rounds 100              # the durability gate
 ./build/quick_bench                           # smoke benchmark
+
+./build/demo /tmp/demo_db                     # worked example, ~100 lines
+./build/lsm_hexdump /tmp/demo_db/000001.log   # read every byte it wrote
+./build/lsm_scan /tmp/demo_db                 # what recovery decided to believe
 ```
 
 Sanitizers:
@@ -154,8 +158,9 @@ possible disagreement is in the safe direction.
 | `src/util/` | encoding (varints, fixed-width LE), CRC32C, POSIX file layer |
 | `src/db/` | log format, writer, reader, `WriteBatch`, memtable, `DBImpl` |
 | `tests/` | unit tests and a ~110-line test framework |
-| `tools/` | `lsm_hexdump`, the crash-test harness, `quick_bench` |
-| `docs/` | the format and design documents |
+| `examples/` | `demo.cpp` — a worked example using only the public headers |
+| `tools/` | `lsm_hexdump`, `lsm_scan`, the crash-test harness, `quick_bench` |
+| `docs/` | the format document and the exercise set |
 
 ### The on-disk format, in one diagram
 
@@ -190,6 +195,25 @@ $ ./build/lsm_hexdump /tmp/demo_db/000001.log
       00000057  65 72 3a 31 07 6b 61 73  68 79 61 70 00 04 63 69  |er:1.kashyap..ci|
       00000067  74 79                                             |ty|
 ```
+
+---
+
+## Learning this codebase
+
+**[docs/02-exercises.md](docs/02-exercises.md)** is a graded set of exercises
+that run against this engine: build it, read a real log byte by byte, corrupt
+each header field in turn and predict what recovery does, change the block size
+and discover what the tests are actually made of, then implement the missing
+`LOCK` file.
+
+Every exercise asks you to **predict the output before you run it**, because
+the gap between the prediction and the result is the part that teaches.
+
+The exercise worth doing even if you skip the rest is
+[#9](docs/02-exercises.md#exercise-9-prove-the-crash-test-has-a-blind-spot):
+run the durability gate with `fsync` disabled entirely and watch it pass. Then
+work out why. It is the clearest possible demonstration that `SIGKILL` is not a
+power cut, and that a test can pass for the wrong reason.
 
 ---
 
@@ -324,7 +348,7 @@ A few decisions worth knowing about before reading:
 ## References
 
 - O'Neil et al., *The Log-Structured Merge-Tree (LSM-Tree)*, 1996 — the original.
-- Google, [LevelDB](https://github.com/google/leveldb) — the clearest readable implementation of this design.
+- Google, [LevelDB](https://github.com/google/leveldb) — the clearest readable implementation of this design, and the source of the block-based log layout and the CRC masking convention used here.
 - Facebook, [RocksDB](https://github.com/facebook/rocksdb) — the production descendant, and the comparison target for Phase 5.
 - Dayan, Athanassoulis, Idreos, *Monkey: Optimal Navigable Key-Value Store*, SIGMOD 2017 — on tuning bloom filters across levels.
 - Castagnoli et al., 1993 — the CRC-32C polynomial.
