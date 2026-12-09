@@ -92,17 +92,44 @@ clean up. Should *any* writes be missing? Which ones, and why?
 **Predict first:** how much slower is `fsync`-per-write than no `fsync` at all?
 Guess a multiple before you look.
 
-Real numbers from a 2-core cloud VM:
+Real numbers, both measured by CI on the same commit — Linux x86-64 and
+macOS arm64:
 
-| configuration | writes/sec | µs/write |
+| configuration | Linux µs/write | macOS µs/write |
 |---|---|---|
-| `kNever` (page cache only) | 999,110 | 1.00 |
-| `kEveryBatch` (fsync per write) | 10,850 | 92.16 |
-| `kEveryBatch`, 1000 per batch | 1,114,652 | 0.90 |
+| `kNever` (page cache only) | 1.00 | 2.74 |
+| `kInterval` 100 ms | 1.10 | 2.94 |
+| `kEveryBatch` (fsync per write) | **92.16** | **674.65** |
+| `kEveryBatch`, 100 per batch | 2.23 | 9.40 |
+| `kEveryBatch`, 1000 per batch | 0.90 | 1.91 |
 
-**The question that matters:** row 3 is *faster* than row 1. How can batching
-1,000 writes per `fsync` beat not syncing at all? (Hint: count the syscalls per
+**Three questions, in increasing order of interest.**
+
+*First:* row 5 is *faster* than row 1 on both platforms. How can batching 1,000
+writes per `fsync` beat not syncing at all? (Hint: count the **syscalls** per
 write, not the syncs.)
+
+*Second:* why is durable writing **7.3× more expensive on macOS** when the rows
+either side of it differ by less than 3×? The answer is in
+`src/util/env_posix.cpp:Sync()`. Linux uses `fdatasync`, which hands the data to
+the device and returns. macOS uses `F_FULLFSYNC`, because its plain `fsync`
+flushes to the device but does **not** ask the device to flush its own volatile
+write cache — the man page says so outright, which means a durability claim
+built on macOS `fsync` is false. `F_FULLFSYNC` is a genuine full device cache
+flush and waits for it.
+
+*Third, and this is the one worth sitting with:* so is Linux's `fdatasync`
+actually durable? It is, if the drive's write cache is disabled or
+battery-backed. On a consumer SSD with its cache on, `fdatasync` can return
+before the data is on NAND, and Linux has historically been criticised for
+exactly this. macOS is not slower because it is worse — it is slower because it
+is making the stronger promise by default. **That is the whole lesson of this
+exercise: a durability number is meaningless without knowing which layer it
+waited for.**
+
+Notice the knock-on effect in CI: the macOS crash-test job verified 7,581
+acknowledged writes in the same number of rounds where Linux managed 40,440.
+Same code, same test, 675 µs versus 92 µs per write.
 
 ---
 
