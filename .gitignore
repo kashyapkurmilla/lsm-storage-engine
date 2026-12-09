@@ -1,0 +1,12 @@
+build/
+build-*/
+*.o
+*.a
+*.so
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+bench_data/
+*_testdb/
+crash_scratch/

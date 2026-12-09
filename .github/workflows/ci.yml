@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.compiler }} ${{ matrix.sanitizer }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: g++
+            sanitizer: none
+            cmake_flags: ""
+          - compiler: clang++
+            sanitizer: none
+            cmake_flags: ""
+          - compiler: g++
+            sanitizer: asan+ubsan
+            cmake_flags: "-DLSM_ASAN=ON"
+          - compiler: g++
+            sanitizer: tsan
+            cmake_flags: "-DLSM_TSAN=ON"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure
+        env:
+          CXX: ${{ matrix.compiler }}
+        # -Werror only in CI: locally a warning should not stop you mid-thought,
+        # but nothing with a warning in it should ever reach main.
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-Werror" \
+            ${{ matrix.cmake_flags }}
+
+      - name: Build
+        run: ninja -C build
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      # The crash test forks and SIGKILLs a child, which the sanitizers'
+      # at-exit leak and race reporting cannot observe through. Run the
+      # durability gate on the plain builds only.
+      - name: Durability gate (kill -9)
+        if: matrix.sanitizer == 'none'
+        run: python3 tools/crash_test.py --rounds 25 --chain-rounds 5 --threads 2
+
+      - name: Smoke benchmark
+        if: matrix.sanitizer == 'none'
+        run: ./build/quick_bench 20000 100
