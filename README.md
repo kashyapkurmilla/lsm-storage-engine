@@ -13,9 +13,11 @@ LevelDB and RocksDB: writes land in a write-ahead log and an in-memory sorted
 structure, get flushed to immutable sorted files on disk, and are merged in the
 background by compaction.
 
-> **Status: Phase 1 of 5 complete.** The write-ahead log, crash recovery and the
-> durability guarantee are built and tested. SSTables, compaction, snapshots and
-> the benchmark harness are the remaining phases — see [Roadmap](#roadmap).
+> **Status: Phase 1 complete, Phase 2 in progress.** The write-ahead log, crash
+> recovery and the durability guarantee are built and tested. The memtable is
+> now a skip list over internal keys, and the bloom filter is built and
+> measured. The on-disk SSTable format, compaction and the benchmark harness
+> are the remaining work — see [Roadmap](#roadmap).
 
 ---
 
@@ -77,6 +79,7 @@ tools/crash_test.py --rounds 100              # the durability gate
 ./build/demo /tmp/demo_db                     # worked example, ~100 lines
 ./build/lsm_hexdump /tmp/demo_db/000001.log   # read every byte it wrote
 ./build/lsm_scan /tmp/demo_db                 # what recovery decided to believe
+./build/bench_memtable                        # skip list vs std::map
 ```
 
 Sanitizers:
@@ -157,11 +160,11 @@ possible disagreement is in the safe direction.
 | Path | Contents |
 |---|---|
 | `include/lsm/` | public headers: `db.h`, `slice.h`, `status.h`, `options.h`, `write_batch.h`, `iterator.h` |
-| `src/util/` | encoding (varints, fixed-width LE), CRC32C, POSIX file layer |
-| `src/db/` | log format, writer, reader, `WriteBatch`, memtable, `DBImpl` |
+| `src/util/` | encoding (varints, fixed-width LE), CRC32C, hash, bloom filter, arena, POSIX file layer |
+| `src/db/` | log format, writer, reader, `WriteBatch`, internal keys, skip list, memtable, `DBIter`, `DBImpl` |
 | `tests/` | unit tests and a ~110-line test framework |
 | `examples/` | `demo.cpp` — a worked example using only the public headers |
-| `tools/` | `lsm_hexdump`, `lsm_scan`, the crash-test harness, `quick_bench` |
+| `tools/` | `lsm_hexdump`, `lsm_scan`, the crash-test harness, `quick_bench`, `bench_memtable` |
 | `docs/` | the format document and the exercise set |
 
 ### The on-disk format, in one diagram
@@ -201,6 +204,11 @@ $ ./build/lsm_hexdump /tmp/demo_db/000001.log
 ---
 
 ## Learning this codebase
+
+**[docs/01-wal-format.md](docs/01-wal-format.md)** explains every byte of the
+write-ahead log. **[docs/03-memtable-and-bloom.md](docs/03-memtable-and-bloom.md)**
+covers internal keys, the skip list, and the bloom filter's false-positive math
+checked against measurement.
 
 **[docs/02-exercises.md](docs/02-exercises.md)** is a graded set of exercises
 that run against this engine: build it, read a real log byte by byte, corrupt
@@ -295,7 +303,8 @@ recovers essentially all of the loss.
 | Phase | Scope | State |
 |---|---|---|
 | **1 — WAL and recovery** | block format, CRC32C, `WriteBatch`, fsync policies, crash recovery, kill -9 gate | **done** |
-| **2 — SSTables and bloom filters** | skip-list memtable, flush to immutable sorted files, data blocks, block index, bloom filter, footer, `MANIFEST` | next |
+| **2a — memtable and filter** | internal keys with sequence folded into the sort order, arena, skip list with lock-free concurrent reads, bloom filter, `DBIter` | **done** |
+| **2b — SSTables** | flush to immutable sorted files, data blocks, block index, footer, filter blocks, `MANIFEST` | next |
 | **3 — Compaction** | leveled *and* size-tiered, switchable by configuration, with measured amplification figures. **Gate: the amplification numbers must be real.** | |
 | **4 — Iterators and snapshots** | merging iterator across memtable and all levels, snapshot reads via sequence numbers | |
 | **5 — Benchmarking** | YCSB A–F against this engine and RocksDB on the same machine, `BENCHMARKS.md`, `POSTMORTEM.md` | |
@@ -340,10 +349,18 @@ A few decisions worth knowing about before reading:
 - **Varints for streaming, fixed width for seeking.** You cannot compute the
   offset of field *N* when every field before it has a variable length. That one
   rule explains every field-width choice in the formats.
-- **The memtable is a `std::map` in Phase 1, deliberately.** Phase 1's job is to
-  prove durability. Putting a hand-written concurrent skip list on the critical
-  path at the same time would mean that when the crash test failed, we would not
-  know which of the two was wrong. Phase 2 swaps it out.
+- **The memtable is a skip list, and not because it is faster.** Measured
+  single-threaded it is about 40% *slower* than `std::map` on point lookups,
+  for a reason that is arithmetic rather than implementation quality (see
+  [docs/03](docs/03-memtable-and-bloom.md#is-it-actually-faster-no-and-that-is-worth-knowing)).
+  It was chosen because a skip list never moves a node, so reads need no locks
+  at all and can run concurrently with a writer — which `std::map` cannot do at
+  any speed.
+- **Sequence numbers live inside the key, not beside it.** An SSTable has
+  nowhere to put a side table of versions, so the ordering has to carry the
+  metadata. Sorting equal user keys by *descending* sequence turns a point
+  lookup into a single seek, makes a snapshot a single integer, and makes
+  compaction a linear scan.
 
 ---
 

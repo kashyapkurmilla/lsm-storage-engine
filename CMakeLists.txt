@@ -53,14 +53,19 @@ endif()
 
 # ---- The library ----------------------------------------------------------
 add_library(lsm
+  src/util/arena.cpp
+  src/util/bloom.cpp
   src/util/coding.cpp
+  src/util/hash.cpp
   src/util/crc32c.cpp
   src/util/env_posix.cpp
   src/util/status.cpp
+  src/db/dbformat.cpp
   src/db/log_writer.cpp
   src/db/log_reader.cpp
   src/db/write_batch.cpp
   src/db/memtable.cpp
+  src/db/db_iter.cpp
   src/db/db_impl.cpp
 )
 target_include_directories(lsm
@@ -108,7 +113,8 @@ endif()
 # ---- Tests ----------------------------------------------------------------
 if(LSM_BUILD_TESTS)
   enable_testing()
-  set(LSM_TESTS test_coding test_crc32c test_log test_recovery)
+  set(LSM_TESTS test_coding test_crc32c test_log test_recovery
+                test_dbformat test_skiplist test_bloom)
   foreach(t ${LSM_TESTS})
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE lsm)
@@ -134,6 +140,10 @@ if(LSM_BUILD_TOOLS)
 
   add_executable(lsm_scan tools/lsm_scan.cpp)
   target_link_libraries(lsm_scan PRIVATE lsm)
+
+  add_executable(bench_memtable tools/bench_memtable.cpp)
+  target_link_libraries(bench_memtable PRIVATE lsm)
+  target_include_directories(bench_memtable PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
   add_executable(quick_bench tools/quick_bench.cpp)
   target_link_libraries(quick_bench PRIVATE lsm)

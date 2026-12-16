@@ -46,8 +46,10 @@ namespace lsm {
 DBImpl::DBImpl(const Options& options, std::string dbname)
     : options_(options),
       dbname_(std::move(dbname)),
-      mem_(std::make_unique<MemTable>()),
-      last_sync_millis_(NowMillis()) {}
+      mem_(new MemTable(internal_comparator_)),
+      last_sync_millis_(NowMillis()) {
+  mem_->Ref();
+}
 
 DBImpl::~DBImpl() {
   std::lock_guard<std::mutex> lock(mu_);
@@ -61,6 +63,7 @@ DBImpl::~DBImpl() {
   if (logfile_) {
     logfile_->Close();
   }
+  if (mem_ != nullptr) mem_->Unref();
 }
 
 // ------------------------------------------------------------------ recovery
@@ -81,6 +84,8 @@ class MemTableInserter final : public WriteBatch::Handler {
     if (seq > *max_seq_) *max_seq_ = seq;
   }
   void Delete(uint64_t seq, const Slice& key) override {
+    // A tombstone carries an empty value. It is a real entry in the memtable,
+    // not the absence of one.
     mem_->Add(seq, kTypeDeletion, key, Slice());
     if (seq > *max_seq_) *max_seq_ = seq;
   }
@@ -161,7 +166,7 @@ Status DBImpl::Recover() {
                      s.ToString().c_str());
         continue;
       }
-      MemTableInserter inserter(mem_.get(), &max_seq);
+      MemTableInserter inserter(mem_, &max_seq);
       s = batch.Iterate(&inserter);
       if (!s.ok()) {
         std::fprintf(stderr, "[lsm] partial batch at offset %llu: %s\n",
@@ -263,7 +268,7 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
 
   // STEP 3: now, and only now, make it visible in memory.
   uint64_t max_seq = last_sequence_;
-  MemTableInserter inserter(mem_.get(), &max_seq);
+  MemTableInserter inserter(mem_, &max_seq);
   s = updates->Iterate(&inserter);
   if (!s.ok()) return s;  // our own encoder is broken; the log record is fine
 
@@ -295,20 +300,39 @@ Status DBImpl::SyncWAL() {
 
 Status DBImpl::Get(const ReadOptions&, const Slice& key, std::string* value) {
   std::lock_guard<std::mutex> lock(mu_);
+
+  // Read as of the latest sequence. Passing a smaller number here is all a
+  // snapshot read requires -- the lookup key carries it, and the internal key
+  // ordering does the rest.
+  const LookupKey lkey(key, last_sequence_);
+
   Status s;
-  if (mem_->Get(key, value, &s)) {
+  if (mem_->Get(lkey, value, &s)) {
     return s;  // OK with the value, or NotFound from a tombstone
   }
-  // Phase 2: this is where the search descends into the SSTables, newest
-  // level first, consulting each file's bloom filter before touching it.
+  // Next phase: on a false return the search descends into the SSTables,
+  // newest level first, consulting each file's bloom filter before opening it.
   return Status::NotFound("not found", key);
 }
 
 Iterator* DBImpl::NewIterator(const ReadOptions&) {
   std::lock_guard<std::mutex> lock(mu_);
-  // Phase 4: this becomes a MergingIterator over the memtable plus every
-  // SSTable, filtered by a snapshot sequence number.
-  return mem_->NewIterator();
+  // The memtable iterator yields every version and every tombstone in
+  // internal order; NewDBIterator collapses that to the user-facing view as
+  // of a sequence number. Once SSTables exist, the only change here is that
+  // the inner iterator becomes a MergingIterator over the memtable plus every
+  // level -- the DBIter wrapper does not change at all, which is the payoff
+  // for separating the two layers now.
+  //
+  // No copying any more: Phase 1 snapshotted the whole map because a std::map
+  // cannot be iterated while it is mutated. The skip list can, so this is
+  // O(1) and the iterator sees a consistent view without duplicating data.
+  return NewDBIterator(mem_->NewIterator(), last_sequence_);
+}
+
+Iterator* DBImpl::NewInternalIteratorForTest(SequenceNumber sequence) {
+  std::lock_guard<std::mutex> lock(mu_);
+  return NewDBIterator(mem_->NewIterator(), sequence);
 }
 
 uint64_t DBImpl::LatestSequence() const {

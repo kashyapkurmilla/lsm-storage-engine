@@ -1,5 +1,6 @@
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <thread>
@@ -426,6 +427,105 @@ LSM_TEST(ConcurrentWritersAllSucceed) {
   }
   delete db;
   DestroyDB(p, opts);
+}
+
+LSM_TEST(ReverseIterationMatchesForward) {
+  // Backward iteration is the hard direction. Going forward, the first entry
+  // for a user key is the newest, so the answer is immediate. Going backward
+  // you meet the OLDEST version first and cannot know whether a newer one
+  // exists until you step past the key entirely -- so DBIter has to carry a
+  // candidate and only commit when the user key changes.
+  //
+  // This fixture is built to break a naive implementation: a key with two
+  // versions (b), and a tombstone in the middle of the range (c).
+  const std::string p = TempDB("reverse");
+  DB* db = FreshOpen(p);
+  for (const char* k : {"a", "b", "c", "d", "e"}) {
+    ASSERT_OK(db->Put(WriteOptions(), k, std::string("v_") + k));
+  }
+  ASSERT_OK(db->Delete(WriteOptions(), "c"));
+  ASSERT_OK(db->Put(WriteOptions(), "b", "v_b2"));
+
+  std::vector<std::string> forward;
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+    for (it->SeekToFirst(); it->Valid(); it->Next()) {
+      forward.push_back(it->key().ToString() + "=" + it->value().ToString());
+    }
+    ASSERT_OK(it->status());
+  }
+
+  std::vector<std::string> reverse;
+  {
+    std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+    for (it->SeekToLast(); it->Valid(); it->Prev()) {
+      reverse.push_back(it->key().ToString() + "=" + it->value().ToString());
+    }
+    ASSERT_OK(it->status());
+  }
+  std::reverse(reverse.begin(), reverse.end());
+
+  // Four live keys: c is deleted, and b must show its NEWER value.
+  ASSERT_EQ(forward.size(), 4u);
+  ASSERT_EQ(forward[1], std::string("b=v_b2"));
+  ASSERT_TRUE(reverse == forward);
+
+  delete db;
+  DestroyDB(p, Options());
+}
+
+LSM_TEST(MemTableKeepsEveryVersionNotJustTheLatest) {
+  // The visible consequence of moving from std::map<user_key, Entry> to a skip
+  // list over internal keys: writing the same key twice now stores TWO
+  // entries, where Phase 1 stored one. That is required -- an SSTable has
+  // nowhere to put a side table of versions, and compaction must see all of
+  // them to decide what to discard.
+  const std::string p = TempDB("versions");
+  DB* db = FreshOpen(p);
+  for (int i = 0; i < 10; i++) {
+    ASSERT_OK(db->Put(WriteOptions(), "same_key", "v" + std::to_string(i)));
+  }
+  // Ten versions, ten sequence numbers, one live key.
+  ASSERT_EQ(db->LatestSequence(), 10u);
+  ASSERT_EQ(Get(db, "same_key"), std::string("v9"));
+
+  std::unique_ptr<Iterator> it(db->NewIterator(ReadOptions()));
+  int live = 0;
+  for (it->SeekToFirst(); it->Valid(); it->Next()) live++;
+  ASSERT_EQ(live, 1);  // the user-facing view still shows exactly one
+  it.reset();
+  delete db;
+  DestroyDB(p, Options());
+}
+
+LSM_TEST(SnapshotSequenceReconstructsAnEarlierState) {
+  // Phase 4 adds the public API for snapshots, but the mechanism is already
+  // here: an iterator built at a lower sequence number sees the database as it
+  // was at that moment. This goes through the internal plumbing directly to
+  // prove the ordering actually supports it.
+  const std::string p = TempDB("snapshot");
+  DB* db = FreshOpen(p);
+  ASSERT_OK(db->Put(WriteOptions(), "k", "first"));   // seq 1
+  const uint64_t snapshot = db->LatestSequence();
+  ASSERT_OK(db->Put(WriteOptions(), "k", "second"));  // seq 2
+  ASSERT_OK(db->Put(WriteOptions(), "late", "x"));    // seq 3
+
+  // Present-day view.
+  ASSERT_EQ(Get(db, "k"), std::string("second"));
+
+  auto* impl = static_cast<DBImpl*>(db);
+  std::unique_ptr<Iterator> snap(impl->NewInternalIteratorForTest(snapshot));
+  std::vector<std::string> seen;
+  for (snap->SeekToFirst(); snap->Valid(); snap->Next()) {
+    seen.push_back(snap->key().ToString() + "=" + snap->value().ToString());
+  }
+  // As of seq 1: k was "first", and "late" did not exist yet.
+  ASSERT_EQ(seen.size(), 1u);
+  ASSERT_EQ(seen[0], std::string("k=first"));
+
+  snap.reset();
+  delete db;
+  DestroyDB(p, Options());
 }
 
 }  // namespace lsm
