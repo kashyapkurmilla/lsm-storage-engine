@@ -18,41 +18,56 @@ std::string NumKey(int i) {
   return std::string(buf, sizeof(buf));
 }
 
-struct Filter {
-  std::string data;
-  const BloomFilterPolicy* policy;
-
-  bool Matches(const Slice& key) const { return policy->KeyMayMatch(key, Slice(data)); }
-};
-
-Filter Build(const BloomFilterPolicy& policy, const std::vector<std::string>& keys) {
+// Builds a filter over `keys` into caller-owned storage.
+//
+// Deliberately an out-parameter rather than a returned struct. The earlier
+// version returned a small struct bundling a std::string with a borrowed
+// pointer to the policy, built from braced-list vector temporaries at the call
+// sites -- which is both a lifetime hazard waiting to happen and, on GCC 15 at
+// -O2, a -Wfree-nonheap-object false positive raised inside libstdc++'s
+// inlined vector destructor. The caller owning its own keys and its own filter
+// bytes is clearer regardless of the compiler.
+void BuildFilter(const BloomFilterPolicy& policy, const std::vector<std::string>& keys,
+                 std::string* out) {
   std::vector<Slice> slices;
   slices.reserve(keys.size());
-  for (const auto& k : keys) slices.emplace_back(k);
-  Filter f;
-  f.policy = &policy;
-  policy.CreateFilter(slices.data(), static_cast<int>(slices.size()), &f.data);
-  return f;
+  for (const std::string& k : keys) slices.emplace_back(k);
+  out->clear();
+  policy.CreateFilter(slices.data(), static_cast<int>(slices.size()), out);
+}
+
+// Convenience for the dense-integer-key tests.
+std::vector<std::string> NumKeys(int first, int count) {
+  std::vector<std::string> keys;
+  keys.reserve(static_cast<size_t>(count));
+  for (int i = 0; i < count; i++) keys.push_back(NumKey(first + i));
+  return keys;
 }
 
 }  // namespace
 
 LSM_TEST(EmptyFilterRejectsEverything) {
   const BloomFilterPolicy policy(10);
-  const Filter f = Build(policy, {});
+  const std::vector<std::string> no_keys;
+  std::string filter;
+  BuildFilter(policy, no_keys, &filter);
   // Nothing was inserted, so every probe must be a confident no. A filter that
   // said "maybe" here would make the whole structure useless on empty files.
-  ASSERT_FALSE(f.Matches(Slice("hello")));
-  ASSERT_FALSE(f.Matches(Slice("world")));
+  ASSERT_FALSE(policy.KeyMayMatch(Slice("hello"), Slice(filter)));
+  ASSERT_FALSE(policy.KeyMayMatch(Slice("world"), Slice(filter)));
 }
 
 LSM_TEST(SmallFilterMatchesWhatWasInserted) {
   const BloomFilterPolicy policy(10);
-  const Filter f = Build(policy, {"hello", "world"});
-  ASSERT_TRUE(f.Matches(Slice("hello")));
-  ASSERT_TRUE(f.Matches(Slice("world")));
-  ASSERT_FALSE(f.Matches(Slice("x")));
-  ASSERT_FALSE(f.Matches(Slice("foo")));
+  std::vector<std::string> keys;
+  keys.push_back("hello");
+  keys.push_back("world");
+  std::string filter;
+  BuildFilter(policy, keys, &filter);
+  ASSERT_TRUE(policy.KeyMayMatch(Slice("hello"), Slice(filter)));
+  ASSERT_TRUE(policy.KeyMayMatch(Slice("world"), Slice(filter)));
+  ASSERT_FALSE(policy.KeyMayMatch(Slice("x"), Slice(filter)));
+  ASSERT_FALSE(policy.KeyMayMatch(Slice("foo"), Slice(filter)));
 }
 
 LSM_TEST(NoFalseNegativesEver) {
@@ -63,12 +78,11 @@ LSM_TEST(NoFalseNegativesEver) {
   for (int bits : {1, 2, 4, 8, 10, 16, 20, 100}) {
     const BloomFilterPolicy policy(bits);
     for (int n : {1, 2, 10, 100, 1000, 10000}) {
-      std::vector<std::string> keys;
-      keys.reserve(static_cast<size_t>(n));
-      for (int i = 0; i < n; i++) keys.push_back(NumKey(i));
-      const Filter f = Build(policy, keys);
+      const std::vector<std::string> keys = NumKeys(0, n);
+      std::string filter;
+      BuildFilter(policy, keys, &filter);
       for (int i = 0; i < n; i++) {
-        if (!f.Matches(Slice(keys[i]))) {
+        if (!policy.KeyMayMatch(Slice(keys[i]), Slice(filter))) {
           LSM_FAIL("FALSE NEGATIVE at bits=" + std::to_string(bits) +
                    " n=" + std::to_string(n) + " key=" + std::to_string(i));
         }
@@ -103,15 +117,15 @@ LSM_TEST(MeasuredFalsePositiveRateMatchesTheory) {
   for (int bits : {4, 8, 10, 16}) {
     const BloomFilterPolicy policy(bits);
 
-    std::vector<std::string> keys;
-    keys.reserve(kNumKeys);
-    for (int i = 0; i < kNumKeys; i++) keys.push_back(NumKey(i));
-    const Filter f = Build(policy, keys);
+    const std::vector<std::string> keys = NumKeys(0, kNumKeys);
+    std::string filter;
+    BuildFilter(policy, keys, &filter);
 
     int false_positives = 0;
     for (int i = 0; i < kNumKeys; i++) {
       // Keys 1,000,000 upward were never inserted.
-      if (f.Matches(Slice(NumKey(i + 1000000)))) false_positives++;
+      const std::string probe = NumKey(i + 1000000);
+      if (policy.KeyMayMatch(Slice(probe), Slice(filter))) false_positives++;
     }
     const double measured = static_cast<double>(false_positives) / kNumKeys;
     const double predicted = policy.ExpectedFalsePositiveRate();
@@ -136,16 +150,17 @@ LSM_TEST(MoreBitsPerKeyMeansFewerFalsePositives) {
   // The monotonicity the tuning table depends on. If this failed, the
   // bits-per-key knob would not mean what the documentation says it means.
   constexpr int kNumKeys = 5000;
-  std::vector<std::string> keys;
-  for (int i = 0; i < kNumKeys; i++) keys.push_back(NumKey(i));
+  const std::vector<std::string> keys = NumKeys(0, kNumKeys);
 
   double previous_rate = 1.0;
   for (int bits : {2, 4, 8, 16}) {
     const BloomFilterPolicy policy(bits);
-    const Filter f = Build(policy, keys);
+    std::string filter;
+    BuildFilter(policy, keys, &filter);
     int fp = 0;
     for (int i = 0; i < kNumKeys; i++) {
-      if (f.Matches(Slice(NumKey(i + 1000000)))) fp++;
+      const std::string probe = NumKey(i + 1000000);
+      if (policy.KeyMayMatch(Slice(probe), Slice(filter))) fp++;
     }
     const double rate = static_cast<double>(fp) / kNumKeys;
     ASSERT_TRUE(rate <= previous_rate);
@@ -154,43 +169,49 @@ LSM_TEST(MoreBitsPerKeyMeansFewerFalsePositives) {
 }
 
 LSM_TEST(FilterSizeIsProportionalToKeysAndBits) {
-  std::vector<std::string> keys;
-  for (int i = 0; i < 1000; i++) keys.push_back(NumKey(i));
+  const std::vector<std::string> keys = NumKeys(0, 1000);
 
-  const Filter f10 = Build(BloomFilterPolicy(10), keys);
+  const BloomFilterPolicy policy10(10);
+  std::string f10;
+  BuildFilter(policy10, keys, &f10);
   // 1000 keys * 10 bits = 10000 bits = 1250 bytes, plus the trailing probe
   // count byte.
-  ASSERT_EQ(f10.data.size(), 1251u);
+  ASSERT_EQ(f10.size(), 1251u);
 
-  const Filter f20 = Build(BloomFilterPolicy(20), keys);
-  ASSERT_EQ(f20.data.size(), 2501u);
+  const BloomFilterPolicy policy20(20);
+  std::string f20;
+  BuildFilter(policy20, keys, &f20);
+  ASSERT_EQ(f20.size(), 2501u);
 }
 
 LSM_TEST(TinyFiltersAreFloored) {
   // Below 64 bits the rate degrades disproportionately, so CreateFilter floors
   // the size. 8 bytes is cheap insurance.
   const BloomFilterPolicy policy(10);
-  const Filter f = Build(policy, {"only"});
-  ASSERT_EQ(f.data.size(), 9u);  // 8 bytes of bits + 1 probe-count byte
-  ASSERT_TRUE(f.Matches(Slice("only")));
+  std::vector<std::string> keys;
+  keys.push_back("only");
+  std::string filter;
+  BuildFilter(policy, keys, &filter);
+  ASSERT_EQ(filter.size(), 9u);  // 8 bytes of bits + 1 probe-count byte
+  ASSERT_TRUE(policy.KeyMayMatch(Slice("only"), Slice(filter)));
 }
 
 LSM_TEST(ProbeCountIsReadFromTheFilterNotThePolicy) {
   // A file written with 10 bits per key must stay readable by a build
   // configured for 16. The probe count lives in the filter's last byte
   // precisely so that changing the default does not invalidate existing files.
-  std::vector<std::string> keys;
-  for (int i = 0; i < 500; i++) keys.push_back(NumKey(i));
+  const std::vector<std::string> keys = NumKeys(0, 500);
 
   const BloomFilterPolicy writer_policy(10);
-  Filter f = Build(writer_policy, keys);
-  ASSERT_EQ(static_cast<int>(static_cast<unsigned char>(f.data.back())),
+  std::string filter;
+  BuildFilter(writer_policy, keys, &filter);
+  ASSERT_EQ(static_cast<int>(static_cast<unsigned char>(filter.back())),
             writer_policy.num_probes());
 
   // Probe it with a DIFFERENTLY configured policy. No false negatives allowed.
   const BloomFilterPolicy reader_policy(16);
-  for (const auto& k : keys) {
-    ASSERT_TRUE(reader_policy.KeyMayMatch(Slice(k), Slice(f.data)));
+  for (const std::string& k : keys) {
+    ASSERT_TRUE(reader_policy.KeyMayMatch(Slice(k), Slice(filter)));
   }
 }
 
@@ -200,9 +221,9 @@ LSM_TEST(UnknownProbeCountIsTreatedAsMaybe) {
   // absent" from a filter we cannot interpret would skip a file that holds the
   // key, which is data loss.
   const BloomFilterPolicy policy(10);
-  std::string f(16, '\0');
-  f.push_back(static_cast<char>(200));  // nonsense probe count
-  ASSERT_TRUE(policy.KeyMayMatch(Slice("anything"), Slice(f)));
+  std::string filter(16, '\0');
+  filter.push_back(static_cast<char>(200));  // nonsense probe count
+  ASSERT_TRUE(policy.KeyMayMatch(Slice("anything"), Slice(filter)));
 }
 
 LSM_TEST(TruncatedFilterIsRejectedSafely) {
